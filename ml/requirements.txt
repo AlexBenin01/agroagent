@@ -1,0 +1,6 @@
+# Dipendenze del SOLO addestramento offline.
+# Non entrano nell'immagine Docker: il runtime carica un JSON di coefficienti
+# e applica una sigmoide, quindi mcp_server resta senza numpy/pandas/sklearn.
+pandas==3.0.5
+scikit-learn==1.9.0
+matplotlib==3.11.1

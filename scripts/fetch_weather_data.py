@@ -47,11 +47,18 @@ RAIN_THRESHOLD_MM = 1.0
 LEAF_WETNESS_RH_PCT = 90.0
 LEAF_WETNESS_RAIN_MM = 0.2
 
+# Le prime quattro alimentano la simulazione; le altre servono solo al modello.
+# La pressione e la sua tendenza sono il predittore sinottico classico del
+# passaggio frontale, la direzione del vento cattura l'avvezione pre-frontale.
 DAILY_VARS = [
     "precipitation_sum",
     "temperature_2m_min",
     "temperature_2m_max",
     "relative_humidity_2m_mean",
+    "pressure_msl_mean",
+    "wind_speed_10m_mean",
+    "wind_direction_10m_dominant",
+    "cloud_cover_mean",
 ]
 HOURLY_VARS = ["relative_humidity_2m", "precipitation"]
 
@@ -62,7 +69,23 @@ FIELDNAMES = [
     "temp_max",
     "humidity_pct",
     "leaf_wetness_h",
+    "pressure_hpa",
+    "wind_speed_kmh",
+    "wind_dir_deg",
+    "cloud_pct",
 ]
+
+# nome nel CSV -> nome nella risposta Open-Meteo
+DAILY_COLUMN_MAP = {
+    "rainfall_mm": "precipitation_sum",
+    "temp_min": "temperature_2m_min",
+    "temp_max": "temperature_2m_max",
+    "humidity_pct": "relative_humidity_2m_mean",
+    "pressure_hpa": "pressure_msl_mean",
+    "wind_speed_kmh": "wind_speed_10m_mean",
+    "wind_dir_deg": "wind_direction_10m_dominant",
+    "cloud_pct": "cloud_cover_mean",
+}
 
 
 class DataQualityError(RuntimeError):
@@ -119,16 +142,10 @@ def build_rows(payload: dict) -> list[dict]:
     wetness = leaf_wetness_by_day(payload["hourly"])
     rows = []
     for i, day in enumerate(daily["time"]):
-        rows.append(
-            {
-                "date": day,
-                "rainfall_mm": daily["precipitation_sum"][i],
-                "temp_min": daily["temperature_2m_min"][i],
-                "temp_max": daily["temperature_2m_max"][i],
-                "humidity_pct": daily["relative_humidity_2m_mean"][i],
-                "leaf_wetness_h": wetness.get(day, 0),
-            }
-        )
+        row = {"date": day, "leaf_wetness_h": wetness.get(day, 0)}
+        for csv_name, api_name in DAILY_COLUMN_MAP.items():
+            row[csv_name] = daily[api_name][i]
+        rows.append(row)
     return rows
 
 
@@ -167,6 +184,12 @@ def validate(rows: list[dict], start: date, end: date) -> None:
             raise DataQualityError(f"umidita' fuori scala il {row['date']}")
         if not 0 <= row["leaf_wetness_h"] <= 24:
             raise DataQualityError(f"bagnatura fogliare fuori scala il {row['date']}")
+        if not 900 <= row["pressure_hpa"] <= 1100:
+            raise DataQualityError(f"pressione implausibile il {row['date']}")
+        if not 0 <= row["wind_dir_deg"] <= 360:
+            raise DataQualityError(f"direzione del vento fuori scala il {row['date']}")
+        if not 0 <= row["cloud_pct"] <= 100:
+            raise DataQualityError(f"copertura nuvolosa fuori scala il {row['date']}")
 
     # 5. verifica FISICA: su almeno un anno il caldo sta in estate e il freddo in inverno
     if len(rows) >= 365:
