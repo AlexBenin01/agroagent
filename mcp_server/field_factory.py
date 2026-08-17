@@ -1,17 +1,18 @@
-"""Creazione di un campo: celle, meteo iniziale (storico + forecast), demo infetta."""
+"""Creazione di un campo: celle, nastro meteo reale, storico iniziale, demo infetta."""
+import logging
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import config
+import weather_tape
 from field_engine import difficulty_profile
 from models import DiseaseCatalog, Field, FieldCell, FieldEvent, WeatherDaily
-from weather_gen import generate_weather_day
 
-WEATHER_HISTORY_DAYS = 7
-FORECAST_DAYS = 7
+logger = logging.getLogger("field_factory")
+
 VALID_DIFFICULTIES = ("normal", "hard", "apocalypse")
 
 
@@ -33,24 +34,37 @@ async def create_field(
     rng = random.Random()
 
     sim_time = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    today = sim_time.date()
+    # L'ancoraggio si calcola prima di costruire il campo: e' NOT NULL e serve
+    # gia' al flush che assegna field.id.
+    weather_tape.check_invariant(date.today())
     field = Field(
         name=name, rows=rows, cols=cols, crop_type="vite",
         simulation_time=sim_time, difficulty=difficulty,
+        weather_anchor_date=weather_tape.anchor_for(date.today()),
+        sim_start_date=today,
     )
     session.add(field)
     await session.flush()
 
-    # Meteo: storico (oggi compreso) + previsioni
-    today = sim_time.date()
-    weather_today = None
-    for offset in range(-(WEATHER_HISTORY_DAYS - 1), 0 + 1):
-        day = generate_weather_day(rng, today + timedelta(days=offset))
-        session.add(WeatherDaily(field_id=field.id, is_forecast=False, **day))
-        if offset == 0:
-            weather_today = day
-    for offset in range(1, FORECAST_DAYS + 1):
-        day = generate_weather_day(rng, today + timedelta(days=offset))
-        session.add(WeatherDaily(field_id=field.id, is_forecast=True, **day))
+    # Il nastro: una chiamata HTTP, poi la partita e' offline e deterministica.
+    source = await weather_tape.build_tape(session, field, date.today())
+    await session.flush()
+
+    # Storico: i 7 giorni che precedono l'inizio, letti dal nastro. Nessuna riga
+    # di previsione viene creata qui: la emette il modello al primo tick.
+    history_days = [
+        today + timedelta(days=offset) for offset in range(-(config.WEATHER_HISTORY_DAYS - 1), 1)
+    ]
+    tape = await weather_tape.tape_days(session, field, history_days)
+    for day in history_days:
+        values = tape.get(day)
+        if values is None:
+            raise RuntimeError(f"nastro incompleto: manca il giorno {day}")
+        session.add(
+            WeatherDaily(field_id=field.id, sim_date=day, is_forecast=False, **values)
+        )
+    weather_today = tape[today]
 
     avg_temp = (weather_today["temp_min"] + weather_today["temp_max"]) / 2
 
@@ -125,6 +139,20 @@ async def create_field(
             field_id=field.id,
             event_type="field_created",
             description=f"Campo '{name}' creato ({rows}x{cols} celle, coltura: vite)",
+            sim_time=sim_time,
+        )
+    )
+    # La provenienza del meteo non si nasconde: se la rete e' mancata e si sta
+    # giocando sul nastro di riserva, deve risultare dalla cronologia.
+    start, end = weather_tape.tape_bounds(field)
+    session.add(
+        FieldEvent(
+            field_id=field.id,
+            event_type="weather_tape",
+            description=(
+                f"Meteo reale dal {start.isoformat()} al {end.isoformat()} "
+                f"(sorgente: {source})"
+            ),
             sim_time=sim_time,
         )
     )

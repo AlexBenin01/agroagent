@@ -27,6 +27,11 @@ services:
       DEFAULT_FIELD_COLS: ${DEFAULT_FIELD_COLS}
       IMAGE_BASE_PATH: ${IMAGE_BASE_PATH}
       UPLOAD_BASE_PATH: /app/uploads
+      # Localita' del nastro meteo reale e del modello di previsione
+      WEATHER_LAT: ${WEATHER_LAT:-45.89}
+      WEATHER_LON: ${WEATHER_LON:-12.30}
+      WEATHER_TAPE_FALLBACK_CSV: /app/data/weather/veneto_tape_fallback.csv
+      RAIN_MODEL_PATH: /app/artifacts/rain_forecast_lr.json
     depends_on:
       postgres:
         condition: service_healthy

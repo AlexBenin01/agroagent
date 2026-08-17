@@ -164,14 +164,25 @@ def serialize_event(e: FieldEvent) -> dict:
 
 
 def serialize_weather(w: WeatherDaily) -> dict:
-    return {
+    out = {
         "sim_date": w.sim_date.isoformat(),
         "rainfall_mm": w.rainfall_mm,
         "humidity_pct": w.humidity_pct,
         "temp_min": w.temp_min,
         "temp_max": w.temp_max,
+        "leaf_wetness_h": w.leaf_wetness_h,
         "is_forecast": w.is_forecast,
     }
+    if w.is_forecast:
+        # sulle righe di previsione l'unico dato che il modello produce e' la
+        # probabilita' di pioggia: i valori meteo sono quelli dell'ultimo giorno
+        # noto e non vanno letti come una previsione.
+        out = {
+            "sim_date": out["sim_date"],
+            "is_forecast": True,
+            "rain_probability": w.rain_probability,
+        }
+    return out
 
 
 async def disease_names_map(session: AsyncSession) -> dict:
@@ -225,7 +236,8 @@ async def current_weather(session: AsyncSession, field: Field) -> dict | None:
     return serialize_weather(w) if w else None
 
 
-async def weather_forecast(session: AsyncSession, field: Field, days: int = 7) -> list[dict]:
+async def weather_forecast(session: AsyncSession, field: Field, days: int = 1) -> list[dict]:
+    """Previsione probabilistica. Orizzonte 1 giorno: e' quanto sa fare il modello."""
     sim_date = field.simulation_time.date()
     result = await session.execute(
         select(WeatherDaily)

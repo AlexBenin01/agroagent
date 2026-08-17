@@ -29,3 +29,7 @@ Thumbs.db
 agroagent_piano_tecnico.md
 frontend_check.png
 *.mp4
+
+# CA locali per ambienti con ispezione TLS: mai committate
+mcp_server/certs/
+agent_service/certs/

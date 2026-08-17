@@ -4,3 +4,7 @@ sqlalchemy[asyncio]==2.0.41
 alembic==1.16.1
 psycopg[binary]==3.2.9
 mcp==1.16.0
+# Una sola chiamata per partita, alla creazione del campo, per scaricare il
+# nastro meteo. Arriva in transitiva con mcp: qui e' pinnato esplicitamente.
+httpx==0.28.1
+

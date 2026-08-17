@@ -16,6 +16,8 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import queries
+import weather_model
+import weather_tape
 from db.session import SessionLocal
 from models import (
     AgentTask,
@@ -24,19 +26,39 @@ from models import (
     FieldCell,
     FieldEvent,
     FieldInventory,
+    ForecastLog,
     ProductCatalog,
     ProductOrder,
     WeatherDaily,
 )
 from sse import broker
-from weather_gen import generate_weather_day
 
 logger = logging.getLogger("field_engine")
 
-FORECAST_DAYS = 7
+# Il modello prevede a +1 giorno soltanto: non si riempiono 7 giorni di finzione.
+FORECAST_DAYS = 1
 HEAVY_RAIN_MM = 10.0
 RISK_ACTIVATION_THRESHOLD = 0.85
 AT_RISK_THRESHOLD = 0.6
+# Ore di bagnatura fogliare che aprono l'infezione (letteratura viticola).
+LEAF_WETNESS_LOW_H = 6.0
+LEAF_WETNESS_HIGH_H = 10.0
+# L'infezione e' stocastica e ha DUE processi distinti, come in epidemiologia
+# vegetale. Un solo parametro non basta: governerebbe insieme quanti focolai
+# nascono e quanto velocemente dilagano, e l'esito risulta bimodale (o campo
+# sano, o campo perso).
+#
+#   primaria    da oospore svernanti nel terreno: rara, apre il focolaio
+#   secondaria  da cella vicina gia' infetta: molto piu' probabile
+#
+# Entrambe sono condizionate al meteo: senza bagnatura fogliare le spore non
+# germinano, quindi in giornate asciutte la diffusione si ferma. Valori tarati
+# con scripts/calibrate_disease.py sul bersaglio 15-35% in 'normal'.
+PRIMARY_INFECTION_RATE = 0.002
+SECONDARY_INFECTION_RATE = 0.08
+# Sotto questo rischio meteorologico non avviene alcuna infezione, nemmeno
+# accanto a una cella malata.
+WEATHER_RISK_FLOOR = 0.6
 # perdita di salute per ora simulata, per velocità di diffusione della malattia
 SPREAD_DECAY_PER_H = {"slow": 0.002, "medium": 0.004, "fast": 0.007}
 RECOVERY_PER_H = 0.003  # recupero celle 'treated'
@@ -91,49 +113,73 @@ async def _advance_weather(
     field: Field,
     start_date: date,
     end_date: date,
-    rng: random.Random,
     events: list[FieldEvent],
     sim_time,
 ) -> None:
-    """Promuove le previsioni in dati effettivi per i giorni attraversati
-    e mantiene 7 giorni di forecast oltre la data corrente."""
-    result = await session.execute(
-        select(WeatherDaily).where(WeatherDaily.field_id == field.id)
-    )
-    by_key = {(w.sim_date, w.is_forecast): w for w in result.scalars()}
+    """Legge dal nastro i giorni attraversati ed emette la previsione a +1.
 
+    Le previsioni NON vengono mai promosse a dati effettivi: il meteo vero
+    arriva dal nastro, quindi una previsione sbagliata resta sbagliata ed e'
+    misurabile. Era esattamente il contrario prima di questa versione, e
+    rendeva l'agente onnisciente.
+    """
+    existing = (
+        await session.execute(
+            select(WeatherDaily.sim_date).where(
+                WeatherDaily.field_id == field.id,
+                WeatherDaily.is_forecast.is_(False),
+            )
+        )
+    ).scalars().all()
+    known = set(existing)
+
+    crossed = []
     day = start_date + timedelta(days=1)
     while day <= end_date:
-        if (day, False) not in by_key:
-            forecast = by_key.get((day, True))
-            values = (
-                {
-                    "sim_date": day,
-                    "rainfall_mm": forecast.rainfall_mm,
-                    "humidity_pct": forecast.humidity_pct,
-                    "temp_min": forecast.temp_min,
-                    "temp_max": forecast.temp_max,
-                }
-                if forecast
-                else generate_weather_day(rng, day)
+        if day not in known:
+            crossed.append(day)
+        day += timedelta(days=1)
+
+    if crossed:
+        tape = await weather_tape.tape_days(session, field, crossed)
+        rewound_announced = False
+        for day in crossed:
+            values = tape.get(day)
+            if values is None:  # non deve accadere: il nastro copre ogni giorno
+                logger.error("nastro senza il giorno %s per il campo %s", day, field.id)
+                continue
+            session.add(
+                WeatherDaily(field_id=field.id, sim_date=day, is_forecast=False, **values)
             )
-            actual = WeatherDaily(field_id=field.id, is_forecast=False, **values)
-            session.add(actual)
-            by_key[(day, False)] = actual
             if values["rainfall_mm"] >= HEAVY_RAIN_MM:
                 events.append(
                     FieldEvent(
                         field_id=field.id,
                         event_type="rain",
                         description=(
-                            f"Pioggia abbondante: {values['rainfall_mm']:.0f} mm il {day.isoformat()}"
+                            f"Pioggia abbondante: {values['rainfall_mm']:.0f} mm "
+                            f"il {day.isoformat()}"
                         ),
                         sim_time=sim_time,
                     )
                 )
-        day += timedelta(days=1)
+            if not rewound_announced and weather_tape.is_rewound(field, day):
+                rewound_announced = True
+                events.append(
+                    FieldEvent(
+                        field_id=field.id,
+                        event_type="weather_tape",
+                        description=(
+                            "Nastro meteo esaurito: si riparte dal primo giorno "
+                            "della registrazione"
+                        ),
+                        sim_time=sim_time,
+                    )
+                )
 
-    # elimina forecast ormai nel passato
+        await _close_forecast_log(session, field, crossed)
+
+    # le previsioni ormai nel passato non servono piu'
     await session.execute(
         delete(WeatherDaily).where(
             WeatherDaily.field_id == field.id,
@@ -141,35 +187,193 @@ async def _advance_weather(
             WeatherDaily.sim_date <= end_date,
         )
     )
-    # estende le previsioni fino a +7 giorni
-    for offset in range(1, FORECAST_DAYS + 1):
-        day = end_date + timedelta(days=offset)
-        if (day, True) not in by_key and (day, False) not in by_key:
-            session.add(
-                WeatherDaily(
-                    field_id=field.id, is_forecast=True, **generate_weather_day(rng, day)
+    await _emit_forecast(session, field, end_date, sim_time)
+
+
+async def _close_forecast_log(
+    session: AsyncSession, field: Field, crossed: list[date]
+) -> None:
+    """Scrive l'esito osservato sulle previsioni dei giorni appena attraversati."""
+    pending = (
+        await session.execute(
+            select(ForecastLog).where(
+                ForecastLog.field_id == field.id,
+                ForecastLog.target_date.in_(crossed),
+                ForecastLog.observed_rain.is_(None),
+            )
+        )
+    ).scalars().all()
+    if not pending:
+        return
+    observed = {
+        w.sim_date: w.rainfall_mm
+        for w in (
+            await session.execute(
+                select(WeatherDaily).where(
+                    WeatherDaily.field_id == field.id,
+                    WeatherDaily.is_forecast.is_(False),
+                    WeatherDaily.sim_date.in_([f.target_date for f in pending]),
                 )
             )
+        ).scalars()
+    }
+    threshold = weather_model.rain_threshold_mm()
+    for entry in pending:
+        rainfall = observed.get(entry.target_date)
+        if rainfall is None:
+            continue
+        entry.observed_mm = rainfall
+        entry.observed_rain = rainfall >= threshold
+
+
+async def _emit_forecast(
+    session: AsyncSession, field: Field, current_day: date, sim_time
+) -> None:
+    """Emette la previsione probabilistica per il giorno successivo.
+
+    Orizzonte 1 giorno soltanto: e' quello che il modello sa fare, e dichiararlo
+    e' piu' onesto che riempire una settimana di finzione.
+    """
+    target = current_day + timedelta(days=1)
+    already = (
+        await session.execute(
+            select(WeatherDaily.id).where(
+                WeatherDaily.field_id == field.id,
+                WeatherDaily.is_forecast.is_(True),
+                WeatherDaily.sim_date == target,
+            )
+        )
+    ).first()
+    if already:
+        return
+
+    history = (
+        await session.execute(
+            select(WeatherDaily)
+            .where(
+                WeatherDaily.field_id == field.id,
+                WeatherDaily.is_forecast.is_(False),
+                WeatherDaily.sim_date <= current_day,
+            )
+            .order_by(WeatherDaily.sim_date.desc())
+            .limit(10)
+        )
+    ).scalars().all()
+    history = list(reversed(history))
+
+    result = weather_model.forecast(history, target)
+    probability = result["rain_probability"]
+
+    # La riga di previsione porta la probabilita'; i valori meteo restano quelli
+    # dell'ultimo giorno noto, perche' il modello prevede la PIOGGIA, non il resto.
+    last = history[-1] if history else None
+    session.add(
+        WeatherDaily(
+            field_id=field.id,
+            sim_date=target,
+            is_forecast=True,
+            rain_probability=probability,
+            rainfall_mm=0.0,
+            humidity_pct=last.humidity_pct if last else 60.0,
+            temp_min=last.temp_min if last else 12.0,
+            temp_max=last.temp_max if last else 22.0,
+            leaf_wetness_h=0.0,
+            pressure_hpa=last.pressure_hpa if last else 1013.25,
+            cloud_pct=last.cloud_pct if last else 50.0,
+            wind_dir_deg=last.wind_dir_deg if last else 0.0,
+            wind_speed_kmh=last.wind_speed_kmh if last else 0.0,
+        )
+    )
+
+    existing_log = (
+        await session.execute(
+            select(ForecastLog.id).where(
+                ForecastLog.field_id == field.id, ForecastLog.target_date == target
+            )
+        )
+    ).first()
+    if not existing_log:
+        session.add(
+            ForecastLog(
+                field_id=field.id,
+                target_date=target,
+                issued_at_sim=sim_time,
+                rain_probability=probability,
+                predicted_rain=probability >= result["decision_threshold"],
+                climatology_prob=result["climatology_prob"],
+                model_version=result["model_version"],
+            )
+        )
+
+
+def _weather_risk(
+    cell: FieldCell,
+    disease: DiseaseCatalog,
+    leaf_wetness_h: float,
+    avg_temp: float,
+    risk_base: float = 0.05,
+) -> float:
+    """Quanto le condizioni ambientali favoriscono l'infezione, senza contagio.
+
+    La bagnatura fogliare ha sostituito l'umidita' media dell'aria: per la
+    peronospora e' la DURATA del velo d'acqua sulla foglia a governare la
+    germinazione delle spore. Le soglie a 6 e 10 ore seguono la letteratura
+    viticola.
+    """
+    risk = risk_base
+    if cell.soil_moisture > 0.7:
+        risk += 0.3
+    if leaf_wetness_h >= LEAF_WETNESS_HIGH_H:
+        risk += 0.3
+    elif leaf_wetness_h >= LEAF_WETNESS_LOW_H:
+        risk += 0.2
+    if disease.favorable_temp_min <= avg_temp <= disease.favorable_temp_max:
+        risk += 0.3
+    return min(1.0, risk)
 
 
 def _disease_risk(
     cell: FieldCell,
     disease: DiseaseCatalog,
-    humidity: float,
+    leaf_wetness_h: float,
     avg_temp: float,
     diseased_neighbor: bool,
     risk_base: float = 0.05,
 ) -> float:
-    risk = risk_base
-    if cell.soil_moisture > 0.7:
-        risk += 0.3
-    if humidity > 80:
-        risk += 0.2
-    if disease.favorable_temp_min <= avg_temp <= disease.favorable_temp_max:
-        risk += 0.3
+    """Rischio complessivo mostrato all'agente: ambiente piu' inoculo vicino."""
+    risk = _weather_risk(cell, disease, leaf_wetness_h, avg_temp, risk_base)
     if diseased_neighbor:
         risk += 0.4
     return min(1.0, risk)
+
+
+def _infection_probability(
+    weather_risk: float,
+    leaf_wetness_h: float,
+    diseased_neighbor: bool,
+    profile: dict,
+    delta_hours: int,
+) -> float:
+    """Probabilita' che la cella si infetti in questo tick.
+
+    La bagnatura fogliare e' condizione NECESSARIA: senza velo d'acqua sulla
+    foglia le spore non germinano, quindi in giornata asciutta non c'e'
+    infezione nemmeno con suolo saturo, temperatura ideale e una cella malata
+    accanto. Senza questo vincolo il suolo bagnato da solo bastava a superare
+    la soglia, il che e' agronomicamente falso.
+
+    Sopra quella condizione il tasso dipende da quale processo e' in gioco
+    (primario o secondario) e l'intensita' meteorologica lo modula da 0 a 1.
+    E' proporzionale alla durata del tick, cosi' avanzare 24 ore in un colpo o
+    in quattro da 6 da' lo stesso risultato atteso.
+    """
+    if leaf_wetness_h < LEAF_WETNESS_LOW_H or weather_risk < WEATHER_RISK_FLOOR:
+        return 0.0
+    span = 1.0 - WEATHER_RISK_FLOOR
+    intensity = (weather_risk - WEATHER_RISK_FLOOR) / span if span > 0 else 1.0
+    rate = SECONDARY_INFECTION_RATE if diseased_neighbor else PRIMARY_INFECTION_RATE
+    daily = rate * profile["spread_mult"] * max(0.0, min(1.0, intensity))
+    return daily * (delta_hours / 24.0)
 
 
 async def run_field_tick(session: AsyncSession, field_id: uuid.UUID, delta_hours: int) -> dict:
@@ -183,7 +387,12 @@ async def run_field_tick(session: AsyncSession, field_id: uuid.UUID, delta_hours
     if field is None:
         raise ValueError(f"Campo {field_id} inesistente")
 
-    rng = random.Random()
+    # Seme derivato da campo e istante simulato: il meteo arriva dal nastro ed
+    # e' gia' deterministico, e cosi' lo diventa anche l'infezione. Stessa
+    # partita, stesso esito — indispensabile per riprodurre un bug o un test.
+    # random.Random(str) deriva il seme dallo sha512 della stringa, quindi e'
+    # stabile fra processi (a differenza di hash()).
+    rng = random.Random(f"{field_id}:{field.simulation_time.isoformat()}")
     profile = difficulty_profile(field.difficulty)
     old_sim = field.simulation_time
     new_sim = old_sim + timedelta(hours=delta_hours)
@@ -191,10 +400,8 @@ async def run_field_tick(session: AsyncSession, field_id: uuid.UUID, delta_hours
     events: list[FieldEvent] = []
     delivered_orders: list[ProductOrder] = []
 
-    # 1. meteo
-    await _advance_weather(
-        session, field, old_sim.date(), new_sim.date(), rng, events, new_sim
-    )
+    # 1. meteo: letto dal nastro reale, mai generato
+    await _advance_weather(session, field, old_sim.date(), new_sim.date(), events, new_sim)
 
     # dati meteo del giorno corrente + pioggia caduta nel periodo
     weather_rows = (
@@ -208,7 +415,7 @@ async def run_field_tick(session: AsyncSession, field_id: uuid.UUID, delta_hours
         )
     ).scalars().all()
     today = next((w for w in weather_rows if w.sim_date == new_sim.date()), None)
-    humidity = today.humidity_pct if today else 60.0
+    leaf_wetness_h = today.leaf_wetness_h if today else 0.0
     avg_temp = (today.temp_min + today.temp_max) / 2 if today else 20.0
     day_fraction = min(1.0, delta_hours / 24.0)
     rain_mm = sum(w.rainfall_mm for w in weather_rows) * day_fraction
@@ -343,14 +550,16 @@ async def run_field_tick(session: AsyncSession, field_id: uuid.UUID, delta_hours
             for nx, ny in _neighbors(cell.x, cell.y, field.cols, field.rows)
             if (nx, ny) in diseased_coords
         }
-        best_risk, best_disease = 0.0, None
+        best_risk, best_disease, best_weather_risk, best_has_neighbor = 0.0, None, 0.0, False
         for disease in diseases:
-            risk = _disease_risk(
-                cell, disease, humidity, avg_temp,
-                disease.id in neighbor_diseases, profile["risk_base"],
+            has_neighbor = disease.id in neighbor_diseases
+            weather_risk = _weather_risk(
+                cell, disease, leaf_wetness_h, avg_temp, profile["risk_base"]
             )
+            risk = min(1.0, weather_risk + (0.4 if has_neighbor else 0.0))
             if risk > best_risk:
                 best_risk, best_disease = risk, disease
+                best_weather_risk, best_has_neighbor = weather_risk, has_neighbor
         cell.disease_risk_score = round(best_risk, 3)
 
         if cell.active_disease_id is None and cell.status not in ("under_treatment",):
@@ -365,7 +574,9 @@ async def run_field_tick(session: AsyncSession, field_id: uuid.UUID, delta_hours
                     )
                     if cell.health_score >= 0.9:
                         cell.status = "healthy"
-            elif best_risk > RISK_ACTIVATION_THRESHOLD and best_disease is not None:
+            elif best_disease is not None and rng.random() < _infection_probability(
+                best_weather_risk, leaf_wetness_h, best_has_neighbor, profile, delta_hours
+            ):
                 cell.active_disease_id = best_disease.id
                 cell.status = "diseased"
                 events.append(

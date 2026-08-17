@@ -11,6 +11,8 @@ from models.models import (
     ProductCatalog,
     ProductOrder,
     WeatherDaily,
+    WeatherTape,
+    ForecastLog,
 )
 
 __all__ = [
@@ -18,6 +20,8 @@ __all__ = [
     "Field",
     "FieldCell",
     "WeatherDaily",
+    "WeatherTape",
+    "ForecastLog",
     "DiseaseCatalog",
     "Checkpoint",
     "AgentTask",

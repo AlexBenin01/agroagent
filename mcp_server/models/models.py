@@ -35,6 +35,10 @@ class Field(Base):
     difficulty: Mapped[str] = mapped_column(Text, nullable=False, default="normal")
     # Velocità di avanzamento real-time del tempo simulato: 0 = pausa, 1..4 = ore/tick
     time_speed: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Ancoraggio al nastro meteo reale: data reale che corrisponde al giorno
+    # simulato di partenza. Il meteo del campo diventa così deterministico.
+    weather_anchor_date: Mapped[date] = mapped_column(Date, nullable=False)
+    sim_start_date: Mapped[date] = mapped_column(Date, nullable=False)
 
     cells: Mapped[list["FieldCell"]] = relationship(back_populates="field")
 
@@ -80,6 +84,72 @@ class WeatherDaily(Base):
     temp_min: Mapped[float] = mapped_column(Float, nullable=False)
     temp_max: Mapped[float] = mapped_column(Float, nullable=False)
     is_forecast: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), nullable=False)
+    # Ore di bagnatura fogliare: per la peronospora conta più della pioggia in sé.
+    leaf_wetness_h: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Variabili sinottiche: servono al modello di previsione, che costruisce le
+    # sue feature da QUESTA tabella — che contiene solo i giorni già attraversati.
+    pressure_hpa: Mapped[float] = mapped_column(Float, nullable=False, default=1013.25)
+    cloud_pct: Mapped[float] = mapped_column(Float, nullable=False, default=50.0)
+    wind_dir_deg: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    wind_speed_kmh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Valorizzata solo sulle righe di previsione: e' l'uscita del modello.
+    rain_probability: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class WeatherTape(Base):
+    """La registrazione meteo reale che il campo riproduce.
+
+    Contiene il futuro della partita, quindi NESSUNA query di gioco deve
+    leggerla: il meteo visibile all'agente vive in `weather_daily`, che riceve
+    un giorno alla volta man mano che l'orologio simulato lo attraversa.
+    """
+
+    __tablename__ = "weather_tape"
+    __table_args__ = (
+        UniqueConstraint("field_id", "real_date", name="uq_weather_tape_field_date"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    field_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("fields.id"), nullable=False)
+    real_date: Mapped[date] = mapped_column(Date, nullable=False)
+    rainfall_mm: Mapped[float] = mapped_column(Float, nullable=False)
+    humidity_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    temp_min: Mapped[float] = mapped_column(Float, nullable=False)
+    temp_max: Mapped[float] = mapped_column(Float, nullable=False)
+    leaf_wetness_h: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    pressure_hpa: Mapped[float] = mapped_column(Float, nullable=False)
+    cloud_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    wind_dir_deg: Mapped[float] = mapped_column(Float, nullable=False)
+    wind_speed_kmh: Mapped[float] = mapped_column(Float, nullable=False)
+    # "open-meteo" oppure "fallback-csv": la provenienza non si nasconde mai
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class ForecastLog(Base):
+    """Previsioni emesse e loro esito: la verifica è parte del prodotto.
+
+    Ogni riga nasce quando il modello emette una previsione per il giorno dopo,
+    e viene chiusa quando quel giorno viene effettivamente attraversato.
+    """
+
+    __tablename__ = "forecast_log"
+    __table_args__ = (
+        UniqueConstraint("field_id", "target_date", name="uq_forecast_log_field_target"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    field_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("fields.id"), nullable=False)
+    target_date: Mapped[date] = mapped_column(Date, nullable=False)
+    issued_at_sim: Mapped[datetime] = mapped_column(nullable=False)
+    rain_probability: Mapped[float] = mapped_column(Float, nullable=False)
+    predicted_rain: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    # riferimento per il Brier Skill Score: la climatologia del mese
+    climatology_prob: Mapped[float] = mapped_column(Float, nullable=False)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    # nulle finché il giorno non viene attraversato
+    observed_rain: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    observed_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now(), nullable=False)
 
 
