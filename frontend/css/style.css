@@ -322,3 +322,67 @@ main {
 @media (max-width: 1080px) {
   main { grid-template-columns: 1fr; }
 }
+
+/* --- previsione e affidabilità --- */
+#forecast-panel h3 {
+  margin: 14px 0 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+.fc-headline { display: flex; align-items: center; gap: 10px; }
+.fc-prob { font-size: 1.9rem; font-weight: 700; line-height: 1; }
+.fc-prob.low { color: var(--green); }
+.fc-prob.mid { color: #d9a441; }
+.fc-prob.high { color: var(--accent); }
+.fc-label { font-size: 0.8rem; line-height: 1.25; }
+.fc-bar {
+  position: relative;
+  height: 8px;
+  margin: 10px 0 8px;
+  background: var(--bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.fc-fill { display: block; height: 100%; }
+.fc-fill.low { background: var(--green); }
+.fc-fill.mid { background: #d9a441; }
+.fc-fill.high { background: var(--accent); }
+/* tacca della climatologia: il riferimento rispetto a cui leggere il numero */
+.fc-clim {
+  position: absolute;
+  top: -2px;
+  width: 2px;
+  height: 12px;
+  background: var(--text);
+  opacity: 0.75;
+}
+.fc-verdict { margin: 4px 0; font-size: 0.82rem; }
+.fc-note { margin: 4px 0; font-size: 0.72rem; line-height: 1.35; }
+.fc-warning {
+  margin: 6px 0 0;
+  font-size: 0.72rem;
+  color: #d9a441;
+  line-height: 1.35;
+}
+.fc-stats { list-style: none; margin: 0; padding: 0; }
+.fc-stats li {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 0;
+  font-size: 0.8rem;
+  border-bottom: 1px solid var(--panel-border);
+}
+.fc-stats b.good { color: var(--green); }
+.fc-stats b.bad { color: var(--accent); }
+.fc-reliability { width: 100%; border-collapse: collapse; font-size: 0.75rem; }
+.fc-reliability th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  padding: 2px 0;
+}
+.fc-reliability td { padding: 2px 0; }
+.fc-reliability td.good { color: var(--green); }
+.fc-reliability td.bad { color: var(--accent); }

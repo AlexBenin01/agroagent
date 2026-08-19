@@ -10,10 +10,12 @@ language what is happening and why.
 
 ## ✨ Highlights
 
-- 🧠 **Agentic core** — a LangGraph **ReAct** agent acts on the world only through **MCP tools** (13 of them), never touching the database directly.
+- 🧠 **Agentic core** — a LangGraph **ReAct** agent acts on the world only through **MCP tools** (15 of them), never touching the database directly.
 - 👁️ **Multimodal diagnosis** — a farmer uploads a real leaf photo; the model *sees* it, recognizes the vine disease and updates the field.
 - 💾 **Persistent memory** — LangGraph Postgres **checkpointer + store** (optional pgvector semantic search) with automatic context summarization to tame the context window.
-- 🕒 **Real-time simulation** — disease spreads by weather & contagion; **1 simulated day = 5 real minutes**, with ×1–×4 speed and Normal/Hard/Apocalypse modes.
+- 🌦️ **Real weather, not synthetic** — the field replays an actual 365-day ERA5 record for Conegliano (Veneto), downloaded once per game from the Open-Meteo archive.
+- 📈 **A forecast model that is verified while you play** — a logistic regression trained on 2016–2023 predicts tomorrow's rain probability; the app scores every forecast against what really happened and shows Brier Skill Score, not just a hit count. **BSS +0.21** on a 580-day held-out test set.
+- 🕒 **Real-time simulation** — disease spreads by leaf wetness & contagion; **1 simulated day = 5 real minutes**, with ×1–×4 speed and Normal/Hard/Apocalypse modes.
 - 📊 **LLM observability** — token-by-token streaming with a live panel: time-to-first-token, time-to-first-tool, tokens/s.
 - 🔌 **Model-agnostic** — any OpenAI-compatible endpoint (Qwen3 on llama.cpp, vLLM, Ollama, or a cloud provider).
 
@@ -38,6 +40,17 @@ Browser (Canvas + Chat) ◀──SSE── MCP Server (FastAPI + FastMCP) ──
 
 ### Key design decisions
 
+- **The game never invents the weather.** `weather_tape` holds a real 365-day
+  ERA5 record; `weather_daily` receives one day at a time as the simulated clock
+  crosses it, and every game query reads `weather_daily`. The agent *cannot* see
+  the future — not by discipline, but by construction. The forecast horizon is
+  **one day**, because that is what the model can actually do.
+- **Train and play never overlap.** The model is trained up to 2024-12-31; the
+  playable tape always starts on or after 2025-01-01. Guards in the fetch script,
+  in the runtime and in the test suite enforce it.
+- **The model ships as coefficients, not as a framework.** A serialized logistic
+  regression is a vector: a 9 KB JSON plus an 8-line sigmoid. `scikit-learn`,
+  `pandas` and `numpy` stay in the offline `ml/` folder and never enter the image.
 - **Simulated clock, not wall clock.** Treatments last *simulation hours*; the field
   engine closes tasks by comparing `sim_time` against `ends_at_sim`. No job queue,
   no real-time timers — advancing simulated time by 72h completes a 72h treatment
@@ -146,6 +159,37 @@ docker compose cp scripts/sprint2_smoke_test.py mcp_server:/app/t.py && docker c
 docker compose cp scripts/sse_smoke_test.py mcp_server:/app/s.py && docker compose exec mcp_server python /app/s.py
 ```
 
+### Unit tests
+
+```bash
+pip install pytest && python -m pytest tests -q     # 45 tests, no database needed
+```
+
+`tests/test_no_leakage.py` is the one that matters: it fails if the forecast ever
+starts leaking the truth again — a bug that is invisible from the outside, because
+the game simply looks like it is working very well.
+
+### Weather model — retrain and verify
+
+```bash
+python scripts/fetch_weather_data.py training   # 2016-01-01 .. 2024-12-31
+python scripts/fetch_weather_data.py test       # everything after 2024
+python scripts/fetch_weather_data.py tape       # 365-day offline fallback
+pip install -r ml/requirements.txt && python ml/train_rain_forecast.py
+
+# does the forecast still behave like a forecast, inside a running game?
+docker compose cp scripts/verify_forecast_skill.py mcp_server:/app/v.py
+docker compose exec mcp_server python /app/v.py --days 120
+
+# does the disease still hit its target incidence with real weather?
+docker compose cp scripts/calibrate_disease.py mcp_server:/app/c.py
+docker compose exec mcp_server python /app/c.py --days 60
+```
+
+The training run writes [`ml/REPORT.md`](ml/REPORT.md) with baselines, skill
+scores, coefficients and a reliability curve, and **refuses to ship a model that
+does not beat calibrated persistence by a stated margin**.
+
 ## Simulation scope (MVP)
 
 | Aspect | Choice |
@@ -154,7 +198,8 @@ docker compose cp scripts/sse_smoke_test.py mcp_server:/app/s.py && docker compo
 | Field | 10×10 grid, 100 m² per cell |
 | Diseases | PlantVillage grape classes: Black Rot, Esca (Black Measles), Leaf Blight |
 | Sensors per cell | Soil moisture, soil temperature, nutrient index |
-| Weather | Daily rainfall, humidity, temperature, 7-day forecast |
+| Weather | **Real ERA5 record** (Conegliano, Veneto): rainfall, humidity, temperature, leaf wetness, pressure, cloud cover, wind |
+| Forecast | Rain probability at +1 day from a logistic regression trained on 2016–2023, verified in-game against the observed record |
 | Photos | Simulated — placeholder images out of the box; PlantVillage subset (CC BY 4.0) recommended |
 | Game modes | Normal / Hard / Apocalypse (disease spread, recovery, delivery scaling) |
 | Inventory | Curative products ordered by the agent, with variable simulated delivery time |
@@ -202,9 +247,20 @@ multimodal LLM endpoint that supports the OpenAI `image_url` format.
 ## MCP tools exposed to the agent
 
 `get_field_state` · `get_cell_detail` · `capture_field_photo` · `get_weather_summary` ·
-`move_focus_area` · `create_checkpoint` · `start_treatment` · `advance_simulation_time` ·
-`query_disease_catalog` · `get_care_protocol` · `query_inventory` · `order_product` ·
-`apply_diagnosis`
+`get_rain_forecast` · `get_forecast_skill` · `move_focus_area` · `create_checkpoint` ·
+`start_treatment` · `advance_simulation_time` · `query_disease_catalog` ·
+`get_care_protocol` · `query_inventory` · `order_product` · `apply_diagnosis`
+
+## Data & attribution
+
+Weather data from the [Open-Meteo](https://open-meteo.com/) archive API
+(**CC BY 4.0**), derived from the **ERA5 / ERA5-Land** reanalysis produced by the
+**Copernicus Climate Change Service (C3S)** at ECMWF. Neither the European
+Commission nor ECMWF is responsible for any use of this data.
+
+A note on scope: the weather is a **single grid point**, not a spatial field. At
+vineyard scale the weather is uniform, so spatial downscaling would be wasted
+work — this is a decision, not an oversight.
 
 ## Stack
 
@@ -233,5 +289,12 @@ multimodal LLM endpoint that supports the OpenAI `image_url` format.
   it to the cell (`apply_diagnosis`), disease reference image on cell click; live
   LLM observability panel (TTFToken/TTFtool/tokens-per-sec); Qwen3 thinking disabled
   for ~70× lower latency
+- [x] Sprint 9 — Real weather & a verified forecast: the simulator replays a real
+  365-day ERA5 record instead of drawing i.i.d. samples; a logistic regression
+  trained on 2016–2023 predicts tomorrow's rain probability (BSS +0.21 on 580 held-out
+  days) and is scored in-game against the observed record; leaf wetness replaces mean
+  humidity in the disease model, with primary/secondary infection separated and
+  calibrated by measurement; closed a leak where today's "forecast" *was* tomorrow's
+  weather, verbatim
 - [ ] Next: end-of-season scoring & budget economy, OAuth 2.1 on `/mcp` if ever
   exposed, in-field fine-tuned classifier as a fallback to the multimodal model

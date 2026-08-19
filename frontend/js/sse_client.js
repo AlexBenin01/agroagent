@@ -6,6 +6,7 @@ import { state, mergeCells, notify } from "./state.js";
 let refetchFullState = null;
 let onTimelineDirty = null;
 let onInventoryDirty = null;
+let onForecastDirty = null;
 
 function setStatus(connected) {
   const dot = document.getElementById("sse-status");
@@ -13,10 +14,11 @@ function setStatus(connected) {
   dot.classList.toggle("off", !connected);
 }
 
-export function initSSE(fieldId, { refetch, timelineDirty, inventoryDirty }) {
+export function initSSE(fieldId, { refetch, timelineDirty, inventoryDirty, forecastDirty }) {
   refetchFullState = refetch;
   onTimelineDirty = timelineDirty;
   onInventoryDirty = inventoryDirty || (() => {});
+  onForecastDirty = forecastDirty || (() => {});
 
   const source = new EventSource(`${MCP_BASE}/events/${fieldId}`);
 
@@ -25,6 +27,7 @@ export function initSSE(fieldId, { refetch, timelineDirty, inventoryDirty }) {
     refetchFullState();
     onTimelineDirty();
     onInventoryDirty();
+    onForecastDirty();
   };
   source.onerror = () => setStatus(false); // EventSource riconnette da solo
 
@@ -64,6 +67,7 @@ export function initSSE(fieldId, { refetch, timelineDirty, inventoryDirty }) {
     refetchFullState(); // meteo/task/checkpoint possono essere cambiati
     onTimelineDirty();
     onInventoryDirty(); // le consegne maturano avanzando il tempo
+    onForecastDirty(); // e le previsioni si chiudono e se ne emettono di nuove
   });
 
   source.addEventListener("product_ordered", () => {

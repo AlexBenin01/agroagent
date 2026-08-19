@@ -36,10 +36,17 @@ async def main() -> None:
             field_id = fields[0]["id"]
 
             result = await session.call_tool("get_field_state", {"field_id": field_id})
+            assert not result.isError, f"tool error: {result.content[0].text}"
             payload = json.loads(result.content[0].text)
-            assert len(payload["cells"]) == 100, "attese 100 celle"
-            print(f"[ok] get_field_state: {len(payload['cells'])} celle, "
-                  f"sim_time={payload['field']['sim_time']}")
+            # Il tool restituisce un RIASSUNTO compatto, non le 100 celle: dallo
+            # Sprint 7 i tool tagliano l'output per non saturare il contesto
+            # dell'agente. Il dettaglio cella per cella sta su get_cell_detail
+            # e sull'endpoint REST /api/fields/{id}.
+            total = sum(payload["status_counts"].values())
+            assert total == 100, f"attese 100 celle nei conteggi, trovate {total}"
+            assert payload["weather_current"], "il riassunto deve includere il meteo"
+            print(f"[ok] get_field_state: {total} celle "
+                  f"({payload['status_counts']}), sim_time={payload['sim_time']}")
 
             result = await session.call_tool(
                 "get_cell_detail", {"field_id": field_id, "x": 2, "y": 2}

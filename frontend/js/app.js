@@ -8,6 +8,7 @@ import { initTimeline, refreshTimeline } from "./timeline.js";
 import { initChat } from "./chat.js";
 import { initInventory, refreshInventory } from "./inventory_panel.js";
 import { initMetricsPanel } from "./metrics_panel.js";
+import { initForecast, refreshForecast } from "./forecast_panel.js";
 
 const DIFFICULTY_LABELS = {
   normal: "🌱 Normale",
@@ -73,6 +74,7 @@ async function startGame(fieldId) {
   initCanvas(() => notify());          // click cella -> re-render pannelli
   initSensorsPanel();
   initInventory(fieldId);
+  initForecast(fieldId);
   initMetricsPanel();
   onChange(renderHeader);
   initSpeedControls(fieldId);
@@ -87,6 +89,8 @@ async function startGame(fieldId) {
     refetch: () => fetchFullState(fieldId).catch(console.error),
     timelineDirty: refreshTimeline,
     inventoryDirty: refreshInventory,
+    // il tempo che avanza chiude previsioni e ne emette di nuove
+    forecastDirty: refreshForecast,
   });
 }
 
