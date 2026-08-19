@@ -153,6 +153,21 @@ async def get_events(field_id: str, limit: int = 20) -> list[dict]:
         return await queries.recent_events(session, field, limit)
 
 
+@app.get("/api/fields/{field_id}/forecast")
+async def get_forecast(field_id: str) -> dict:
+    """Previsione di domani piu' la sua verifica: e' cio' che alimenta il
+    pannello di affidabilita' nel frontend."""
+    async with SessionLocal() as session:
+        try:
+            field = await queries.get_field_or_error(session, field_id)
+        except ValueError as err:
+            raise _handle(err)
+        return {
+            "forecast": await queries.rain_forecast(session, field),
+            "skill": await queries.forecast_skill(session, field),
+        }
+
+
 @app.get("/api/fields/{field_id}/inventory")
 async def get_inventory(field_id: str) -> dict:
     async with SessionLocal() as session:

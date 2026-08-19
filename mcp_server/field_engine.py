@@ -148,9 +148,18 @@ async def _advance_weather(
             if values is None:  # non deve accadere: il nastro copre ogni giorno
                 logger.error("nastro senza il giorno %s per il campo %s", day, field.id)
                 continue
+            # Previsione per QUESTO giorno prima di scriverne il meteo effettivo:
+            # cosi' usa esclusivamente i giorni precedenti, esattamente come se
+            # l'orologio si fosse fermato li'. Per il primo giorno attraversato
+            # la previsione esiste gia' (emessa al tick precedente) e non viene
+            # rifatta. Senza questo, un salto di 30 giorni ne produrrebbe una
+            # sola e il pannello di verifica resterebbe vuoto.
+            await _emit_forecast(session, field, day - timedelta(days=1), sim_time)
             session.add(
                 WeatherDaily(field_id=field.id, sim_date=day, is_forecast=False, **values)
             )
+            # rende visibile la riga alle query dei giorni successivi del ciclo
+            await session.flush()
             if values["rainfall_mm"] >= HEAVY_RAIN_MM:
                 events.append(
                     FieldEvent(

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import config
 
+import weather_model
 from models import (
     AgentTask,
     Checkpoint,
@@ -16,6 +17,7 @@ from models import (
     FieldCell,
     FieldEvent,
     FieldInventory,
+    ForecastLog,
     ProductCatalog,
     ProductOrder,
     WeatherDaily,
@@ -508,3 +510,166 @@ async def weather_summary(session: AsyncSession, field: Field, days_back: int = 
         summary["temp_min"] = min(w.temp_min for w in history)
         summary["temp_max"] = max(w.temp_max for w in history)
     return summary
+
+
+# --------------------------------------------------------------------------
+# Previsione probabilistica e sua verifica
+# --------------------------------------------------------------------------
+# Sotto questa numerosità l'intervallo di confidenza sul Brier Skill Score è
+# così largo da rendere il valore poco informativo: va detto, non nascosto.
+MIN_RELIABLE_SAMPLE = 30
+
+
+async def rain_forecast(session: AsyncSession, field: Field) -> dict:
+    """Probabilità di pioggia per il giorno successivo a quello simulato.
+
+    Restituisce la previsione EMESSA e registrata nel forecast_log, non una
+    ricalcolata al volo: ciò che l'agente legge dev'essere esattamente ciò che
+    verrà poi verificato, altrimenti le due cose divergono senza che si veda.
+    """
+    sim_date = field.simulation_time.date()
+    target = sim_date + timedelta(days=1)
+
+    entry = (
+        await session.execute(
+            select(ForecastLog).where(
+                ForecastLog.field_id == field.id, ForecastLog.target_date == target
+            )
+        )
+    ).scalar_one_or_none()
+
+    if entry is not None:
+        return {
+            "sim_date": sim_date.isoformat(),
+            "target_date": target.isoformat(),
+            "horizon_days": 1,
+            "rain_probability": round(entry.rain_probability, 3),
+            "expected_rain": entry.predicted_rain,
+            "threshold_mm": weather_model.rain_threshold_mm(),
+            "climatology_prob": round(entry.climatology_prob, 3),
+            "model_version": entry.model_version,
+            "issued": True,
+        }
+
+    # Nessuna previsione ancora emessa (campo appena creato, prima del primo
+    # tick): si calcola al volo senza registrarla, perché registrarla qui
+    # significherebbe far dipendere la verifica da chi legge.
+    history = list(
+        reversed(
+            (
+                await session.execute(
+                    select(WeatherDaily)
+                    .where(
+                        WeatherDaily.field_id == field.id,
+                        WeatherDaily.is_forecast.is_(False),
+                        WeatherDaily.sim_date <= sim_date,
+                    )
+                    .order_by(WeatherDaily.sim_date.desc())
+                    .limit(10)
+                )
+            ).scalars().all()
+        )
+    )
+    result = weather_model.forecast(history, target)
+    return {
+        "sim_date": sim_date.isoformat(),
+        "target_date": target.isoformat(),
+        "horizon_days": 1,
+        "rain_probability": result["rain_probability"],
+        "expected_rain": result["rain_probability"] >= result["decision_threshold"],
+        "threshold_mm": result["threshold_mm"],
+        "climatology_prob": result["climatology_prob"],
+        "model_version": result["model_version"],
+        "issued": False,
+    }
+
+
+def _reliability_bins(entries: list[ForecastLog]) -> list[dict]:
+    """Curva di affidabilità: quando dico 70%, piove il 70% delle volte?"""
+    bins = []
+    for i in range(5):
+        low, high = i * 0.2, (i + 1) * 0.2
+        chunk = [
+            e for e in entries
+            if low <= e.rain_probability < high or (i == 4 and e.rain_probability == 1.0)
+        ]
+        if not chunk:
+            continue
+        bins.append(
+            {
+                "range": f"{low:.0%}-{high:.0%}",
+                "predicted": round(sum(e.rain_probability for e in chunk) / len(chunk), 3),
+                "observed": round(sum(1 for e in chunk if e.observed_rain) / len(chunk), 3),
+                "n": len(chunk),
+            }
+        )
+    return bins
+
+
+async def forecast_skill(session: AsyncSession, field: Field) -> dict:
+    """Affidabilità misurata delle previsioni emesse in questa partita.
+
+    Il conteggio azzeccate/sbagliate c'è perché è quello che si capisce a colpo
+    d'occhio, ma da solo inganna: su eventi sbilanciati "non piove mai" prende
+    circa il 70% e sembra bravo. Per questo accanto ci sono sempre il Brier
+    score e il Brier Skill Score rispetto alla climatologia, che è il vero
+    metro di paragone.
+    """
+    rows = (
+        await session.execute(
+            select(ForecastLog)
+            .where(ForecastLog.field_id == field.id)
+            .order_by(ForecastLog.target_date)
+        )
+    ).scalars().all()
+
+    verified = [e for e in rows if e.observed_rain is not None]
+    pending = len(rows) - len(verified)
+    out = {
+        "issued": len(rows),
+        "verified": len(verified),
+        "pending": pending,
+        "model_version": rows[-1].model_version if rows else None,
+    }
+    if not verified:
+        out["note"] = "nessuna previsione ancora verificata: avanza il tempo simulato"
+        return out
+
+    n = len(verified)
+    correct = sum(1 for e in verified if e.predicted_rain == e.observed_rain)
+    hits = sum(1 for e in verified if e.predicted_rain and e.observed_rain)
+    misses = sum(1 for e in verified if not e.predicted_rain and e.observed_rain)
+    false_alarms = sum(1 for e in verified if e.predicted_rain and not e.observed_rain)
+
+    def outcome(e: ForecastLog) -> float:
+        return 1.0 if e.observed_rain else 0.0
+
+    brier = sum((e.rain_probability - outcome(e)) ** 2 for e in verified) / n
+    brier_clim = sum((e.climatology_prob - outcome(e)) ** 2 for e in verified) / n
+
+    out.update(
+        {
+            "azzeccate": correct,
+            "sbagliate": n - correct,
+            "hit_rate": round(correct / n, 3),
+            "brier_score": round(brier, 4),
+            "brier_climatologia": round(brier_clim, 4),
+            "brier_skill_score": round(1 - brier / brier_clim, 3) if brier_clim > 0 else None,
+            "POD": round(hits / (hits + misses), 3) if hits + misses else None,
+            "FAR": round(false_alarms / (hits + false_alarms), 3) if hits + false_alarms else None,
+            "CSI": (
+                round(hits / (hits + misses + false_alarms), 3)
+                if hits + misses + false_alarms
+                else None
+            ),
+            "prob_media_prevista": round(sum(e.rain_probability for e in verified) / n, 3),
+            "freq_osservata": round(sum(1 for e in verified if e.observed_rain) / n, 3),
+            "reliability": _reliability_bins(verified),
+        }
+    )
+    if n < MIN_RELIABLE_SAMPLE:
+        out["sample_warning"] = (
+            f"solo {n} previsioni verificate: sotto le {MIN_RELIABLE_SAMPLE} "
+            "il Brier Skill Score è ancora molto instabile"
+        )
+    return out

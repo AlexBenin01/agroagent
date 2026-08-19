@@ -9,8 +9,9 @@ MAX_ADVANCE_HOURS = 720
 
 @mcp.tool()
 async def get_weather_summary(field_id: str, days_back: int = 7) -> dict:
-    """Riassunto meteo: pioggia cumulata e umidità media degli ultimi N giorni
-    simulati, range temperature e previsione per i prossimi 7 giorni."""
+    """Riassunto meteo REALE degli ultimi N giorni simulati: pioggia cumulata,
+    umidità media, range di temperatura e ore di bagnatura fogliare. Include la
+    previsione probabilistica per domani (orizzonte 1 giorno)."""
     if not 1 <= days_back <= 30:
         raise ValueError("days_back deve essere tra 1 e 30")
     async with SessionLocal() as session:
@@ -29,3 +30,33 @@ async def advance_simulation_time(field_id: str, hours: int) -> dict:
     async with SessionLocal() as session:
         await queries.get_field_or_error(session, field_id)
     return await advance_field_and_publish(field_id, hours)
+
+
+@mcp.tool()
+async def get_rain_forecast(field_id: str) -> dict:
+    """Probabilità che DOMANI piova (>= 1 mm), da un modello statistico
+    addestrato su dati meteo reali del Veneto 1996-2024. Orizzonte: 1 giorno.
+
+    Restituisce una probabilità, non un sì/no: 'rain_probability' 0.0-1.0 e
+    'climatology_prob', cioè quanto pioverebbe di norma in quel mese. Serve a
+    decidere se rimandare un trattamento fungicida, che la pioggia dilaverebbe.
+    """
+    async with SessionLocal() as session:
+        field = await queries.get_field_or_error(session, field_id)
+        return await queries.rain_forecast(session, field)
+
+
+@mcp.tool()
+async def get_forecast_skill(field_id: str) -> dict:
+    """Quanto sono state affidabili finora le previsioni di pioggia in questa
+    partita: quante emesse, azzeccate e sbagliate, più Brier score e Brier
+    Skill Score rispetto alla climatologia.
+
+    Il conteggio azzeccate/sbagliate da solo inganna su eventi sbilanciati: il
+    Brier Skill Score è il metro corretto, positivo se il modello batte la
+    climatologia. Con meno di 30 previsioni verificate la risposta include un
+    avviso sulla numerosità.
+    """
+    async with SessionLocal() as session:
+        field = await queries.get_field_or_error(session, field_id)
+        return await queries.forecast_skill(session, field)

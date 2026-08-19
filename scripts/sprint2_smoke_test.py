@@ -36,7 +36,7 @@ async def main() -> None:
             tools = await session.list_tools()
             names = sorted(t.name for t in tools.tools)
             print(f"[ok] {len(names)} tool: {names}")
-            assert len(names) == 13, "attesi 13 tool MCP"
+            assert len(names) == 15, "attesi 15 tool MCP"
 
             state = parse(await session.call_tool("get_field_state", {"field_id": field_id}))
             diseased = [c for c in state["critical_cells"] if c["status"] == "diseased"]
@@ -101,6 +101,19 @@ async def main() -> None:
             print(f"[ok] get_weather_summary: pioggia 7gg={weather['total_rainfall_mm']}mm, "
                   f"forecast={len(weather['forecast'])} giorni")
 
+            fc = parse(await session.call_tool("get_rain_forecast", {"field_id": field_id}))
+            assert 0.0 <= fc["rain_probability"] <= 1.0, "probabilita' fuori dominio"
+            assert fc["horizon_days"] == 1, "l'orizzonte dichiarato deve essere 1 giorno"
+            assert fc["model_version"], "la previsione deve dichiarare la sua provenienza"
+            print(f"[ok] get_rain_forecast: {fc['rain_probability']:.0%} di pioggia il "
+                  f"{fc['target_date']} (climatologia {fc['climatology_prob']:.0%}, "
+                  f"modello {fc['model_version']})")
+
+            skill = parse(await session.call_tool("get_forecast_skill", {"field_id": field_id}))
+            assert skill["issued"] >= 1, "almeno una previsione deve essere stata emessa"
+            print(f"[ok] get_forecast_skill: {skill['issued']} emesse, "
+                  f"{skill['verified']} verificate")
+
             # avanza 72h: il trattamento chimico (72h) deve completarsi
             adv = parse(await session.call_tool(
                 "advance_simulation_time", {"field_id": field_id, "hours": 72}))
@@ -108,6 +121,14 @@ async def main() -> None:
             assert done, "il task di trattamento doveva completarsi dopo 72h"
             print(f"[ok] advance_simulation_time 72h -> task completato, "
                   f"sim_time={adv['new_sim_time']}, eventi={len(adv['events_generated'])}")
+
+            skill = parse(await session.call_tool("get_forecast_skill", {"field_id": field_id}))
+            assert skill["verified"] >= 1, "dopo 72h almeno una previsione va verificata"
+            assert skill["azzeccate"] + skill["sbagliate"] == skill["verified"]
+            assert "sample_warning" in skill, "con pochi campioni va dichiarata l'incertezza"
+            print(f"[ok] verifica previsioni: {skill['azzeccate']} azzeccate / "
+                  f"{skill['sbagliate']} sbagliate su {skill['verified']}, "
+                  f"BSS={skill['brier_skill_score']}")
 
             detail = parse(await session.call_tool(
                 "get_cell_detail", {"field_id": field_id, "x": cx, "y": cy}))
