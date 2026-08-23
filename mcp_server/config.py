@@ -22,7 +22,7 @@ WEATHER_TAPE_FALLBACK_CSV = os.getenv(
     "WEATHER_TAPE_FALLBACK_CSV", "/app/data/weather/veneto_tape_fallback.csv"
 )
 WEATHER_HISTORY_DAYS = int(os.getenv("WEATHER_HISTORY_DAYS", "7"))
-RAIN_MODEL_PATH = os.getenv("RAIN_MODEL_PATH", "/app/artifacts/rain_forecast_lr.json")
+RAIN_MODEL_PATH = os.getenv("RAIN_MODEL_PATH", "/app/artifacts/conegliano.json")
 
 DEFAULT_FIELD_ROWS = int(os.getenv("DEFAULT_FIELD_ROWS", "10"))
 DEFAULT_FIELD_COLS = int(os.getenv("DEFAULT_FIELD_COLS", "10"))

@@ -39,6 +39,25 @@ def test_il_generatore_casuale_di_meteo_non_esiste_piu():
     )
 
 
+def test_il_modello_non_viene_addestrato_qui():
+    """Una seconda pipeline di addestramento non deve ricomparire.
+
+    Il modello vive in rain-tomorrow, che lo addestra su Conegliano e pubblica
+    l'artefatto che questo repository monta verbatim. Due copie dello stesso
+    modello divergono: la prossima volta che migliora, migliorerebbe da una parte
+    sola, e il gioco girerebbe per mesi su una versione vecchia senza che nessuno
+    veda il disallineamento.
+    """
+    root = Path(field_engine.__file__).parent.parent
+    assert not (root / "ml").exists(), (
+        "la cartella ml/ e' tornata: il modello va addestrato in rain-tomorrow"
+    )
+    for csv in ("veneto_daily_2016_2024.csv", "veneto_test_2025_2026.csv"):
+        assert not (root / "data" / "weather" / csv).exists(), (
+            f"{csv} e' tornato: i dati di addestramento stanno in rain-tomorrow"
+        )
+
+
 # --------------------------------------------------------------------------
 # 2. La riga di previsione non deve far trapelare valori meteo
 # --------------------------------------------------------------------------
@@ -78,6 +97,12 @@ def _day(d: date, **kwargs):
         sim_date=d, rainfall_mm=1.0, humidity_pct=70.0, temp_min=10.0, temp_max=20.0,
         leaf_wetness_h=5.0, pressure_hpa=1012.0, cloud_pct=40.0,
         wind_dir_deg=200.0, wind_speed_kmh=9.0,
+        # La forma della giornata, con valori DIVERSI da zero: se restassero a
+        # zero il test sul bersaglio passerebbe anche se queste feature venissero
+        # lette dal giorno sbagliato, perche' sarebbero uguali ovunque.
+        d_pressure_intraday=-2.5, pressure_drop_today=1.8, cloud_evening=65.0,
+        cloud_trend=-12.0, dewpoint_depression_pm=3.4, wind_veer=17.0,
+        precip_hours_today=6.0, rh_evening_excess=4.2,
     )
     base.update(kwargs)
     return SimpleNamespace(**base)

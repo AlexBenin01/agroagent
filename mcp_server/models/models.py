@@ -93,6 +93,18 @@ class WeatherDaily(Base):
     cloud_pct: Mapped[float] = mapped_column(Float, nullable=False, default=50.0)
     wind_dir_deg: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     wind_speed_kmh: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # La forma della giornata, ricavata dalle ore in weather_tape.py. Una media
+    # giornaliera non distingue "coperto tutto il giorno" da "schiarita, poi si
+    # copre", e la seconda dice qualcosa su domani. Ordine e nomi sono quelli di
+    # INTRADAY_FIELDS: il modello li legge posizionalmente.
+    d_pressure_intraday: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    pressure_drop_today: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    cloud_evening: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    cloud_trend: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    dewpoint_depression_pm: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    wind_veer: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    precip_hours_today: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    rh_evening_excess: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     # Valorizzata solo sulle righe di previsione: e' l'uscita del modello.
     rain_probability: Mapped[float | None] = mapped_column(Float, nullable=True)
 
@@ -122,6 +134,18 @@ class WeatherTape(Base):
     cloud_pct: Mapped[float] = mapped_column(Float, nullable=False)
     wind_dir_deg: Mapped[float] = mapped_column(Float, nullable=False)
     wind_speed_kmh: Mapped[float] = mapped_column(Float, nullable=False)
+    # La forma della giornata, ricavata dalle ore in weather_tape.py. Una media
+    # giornaliera non distingue "coperto tutto il giorno" da "schiarita, poi si
+    # copre", e la seconda dice qualcosa su domani. Ordine e nomi sono quelli di
+    # INTRADAY_FIELDS: il modello li legge posizionalmente.
+    d_pressure_intraday: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    pressure_drop_today: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    cloud_evening: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    cloud_trend: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    dewpoint_depression_pm: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    wind_veer: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    precip_hours_today: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    rh_evening_excess: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     # "open-meteo" oppure "fallback-csv": la provenienza non si nasconde mai
     source: Mapped[str] = mapped_column(Text, nullable=False)
 

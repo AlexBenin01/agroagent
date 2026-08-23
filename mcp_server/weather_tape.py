@@ -14,7 +14,8 @@ Due invarianti, entrambe fatte rispettare dal codice:
     attraversati. Tutte le query di gioco leggono `weather_daily`: l'agente non
     puo' sbirciare il futuro per costruzione, non per disciplina.
 
-Motivazioni e numeri in ml/API_NOTES.md.
+Le variabili richieste e la loro derivazione stanno in rain-tomorrow,
+src/config.py e src/sources.py: e' li' che il modello viene addestrato.
 """
 import csv
 import logging
@@ -26,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import config
+from intraday import HOURLY_VARS, INTRADAY_FIELDS, intraday_features
 from models import Field, WeatherTape
 
 logger = logging.getLogger("weather_tape")
@@ -51,8 +53,6 @@ DAILY_VARS = [
     "wind_direction_10m_dominant",
     "cloud_cover_mean",
 ]
-HOURLY_VARS = ["relative_humidity_2m", "precipitation"]
-
 # nome della colonna -> nome nella risposta Open-Meteo
 COLUMN_MAP = {
     "rainfall_mm": "precipitation_sum",
@@ -69,6 +69,7 @@ COLUMN_MAP = {
 WEATHER_FIELDS = (
     "rainfall_mm", "humidity_pct", "temp_min", "temp_max",
     "leaf_wetness_h", "pressure_hpa", "cloud_pct", "wind_dir_deg", "wind_speed_kmh",
+    *INTRADAY_FIELDS,
 )
 
 
@@ -118,12 +119,18 @@ async def _fetch_from_archive(start: date, end: date) -> list[dict]:
 
     daily = payload["daily"]
     wetness = _leaf_wetness_by_day(payload["hourly"])
+    shape = intraday_features(payload["hourly"])
     rows = []
     for i, day in enumerate(daily["time"]):
         row = {
             "real_date": date.fromisoformat(day),
             "leaf_wetness_h": float(wetness.get(day, 0)),
         }
+        # intraday_features degrada da sola sulle ore mancanti; se il giorno
+        # manca del tutto restano gli zeri, che sono il suo stesso ripiego.
+        derived = shape.get(day, {})
+        for name in INTRADAY_FIELDS:
+            row[name] = float(derived.get(name, 0.0))
         for column, api_name in COLUMN_MAP.items():
             value = daily[api_name][i]
             if value is None:
@@ -145,9 +152,19 @@ def _load_fallback_csv(start: date, end: date) -> list[dict]:
         raise TapeError(f"nastro di riserva assente: {path}")
 
     with path.open(encoding="utf-8") as fh:
-        source = list(csv.DictReader(fh))
+        reader = csv.DictReader(fh)
+        header = set(reader.fieldnames or ())
+        source = list(reader)
     if len(source) < TAPE_DAYS:
         raise TapeError(f"nastro di riserva troppo corto: {len(source)} giorni su {TAPE_DAYS}")
+    # Un CSV scaricato prima delle feature infragiornaliere non ha le colonne
+    # nuove: meglio dirlo che sollevare un KeyError a meta' del caricamento.
+    missing = [c for c in WEATHER_FIELDS if c not in header]
+    if missing:
+        raise TapeError(
+            f"nastro di riserva obsoleto, mancano le colonne {', '.join(missing)}: "
+            f"rigeneralo con python scripts/fetch_weather_data.py"
+        )
 
     rows = []
     for offset in range(TAPE_DAYS):

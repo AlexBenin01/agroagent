@@ -18,7 +18,7 @@ if str(MCP_SERVER) not in sys.path:
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://test@localhost/test")
 os.environ.setdefault("MCP_AUTH_TOKEN", "test-token")
 os.environ.setdefault(
-    "RAIN_MODEL_PATH", str(MCP_SERVER / "artifacts" / "rain_forecast_lr.json")
+    "RAIN_MODEL_PATH", str(MCP_SERVER / "artifacts" / "conegliano.json")
 )
 os.environ.setdefault(
     "WEATHER_TAPE_FALLBACK_CSV", str(ROOT / "data" / "weather" / "veneto_tape_fallback.csv")

@@ -17,15 +17,14 @@ Da eseguire dentro il container:
 """
 import argparse
 import asyncio
-import json
 import sys
-from pathlib import Path
 
 from sqlalchemy import delete, select
 
 import config
 import field_engine
 import queries
+import weather_model
 from db.session import SessionLocal
 from field_factory import create_field
 from models import (
@@ -52,12 +51,13 @@ async def _drop(field_id) -> None:
 
 
 def offline_bss() -> float | None:
-    path = Path(config.RAIN_MODEL_PATH)
-    if not path.is_file():
-        return None
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    return payload.get("test_metrics", {}).get("bss_vs_climatology")
+    """Lo skill misurato sul test post-2024, dichiarato dentro l'artefatto.
 
+    Passa da weather_model invece di rileggere il JSON: nello schema 2 la
+    metrica ha cambiato chiave e nome, e un lettore separato tornerebbe None
+    senza dirlo, facendo sembrare assente un confronto che invece esiste.
+    """
+    return weather_model.offline_bss()
 
 async def main() -> int:
     parser = argparse.ArgumentParser()

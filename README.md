@@ -49,8 +49,15 @@ Browser (Canvas + Chat) ◀──SSE── MCP Server (FastAPI + FastMCP) ──
   playable tape always starts on or after 2025-01-01. Guards in the fetch script,
   in the runtime and in the test suite enforce it.
 - **The model ships as coefficients, not as a framework.** A serialized logistic
-  regression is a vector: a 9 KB JSON plus an 8-line sigmoid. `scikit-learn`,
-  `pandas` and `numpy` stay in the offline `ml/` folder and never enter the image.
+  regression is a vector: a JSON plus an 8-line sigmoid. `scikit-learn`, `pandas`
+  and `numpy` never enter the image.
+- **The model is not trained here.** It lives in
+  [rain-tomorrow](https://github.com/AlexBenin01/rain-tomorrow), which trains it on
+  Conegliano, scores it on 589 held-out days and publishes `models/conegliano.json`.
+  That file is mounted verbatim, because the field sits on the same ERA5 grid node.
+  Keeping a second copy of the training pipeline here only meant watching the two
+  diverge. `scripts/sync_model.py` updates it; the server verifies the artefact
+  reproduces its own training output on startup and refuses to boot otherwise.
 - **Simulated clock, not wall clock.** Treatments last *simulation hours*; the field
   engine closes tasks by comparing `sim_time` against `ends_at_sim`. No job queue,
   no real-time timers — advancing simulated time by 72h completes a 72h treatment
@@ -169,13 +176,12 @@ pip install pytest && python -m pytest tests -q     # 45 tests, no database need
 starts leaking the truth again — a bug that is invisible from the outside, because
 the game simply looks like it is working very well.
 
-### Weather model — retrain and verify
+### Weather model — update and verify
 
 ```bash
-python scripts/fetch_weather_data.py training   # 2016-01-01 .. 2024-12-31
-python scripts/fetch_weather_data.py test       # everything after 2024
-python scripts/fetch_weather_data.py tape       # 365-day offline fallback
-pip install -r ml/requirements.txt && python ml/train_rain_forecast.py
+python scripts/sync_model.py --check            # is the artefact still the published one?
+python scripts/sync_model.py                    # pull it, verify it, then write it
+python scripts/fetch_weather_data.py            # 365-day offline fallback tape
 
 # does the forecast still behave like a forecast, inside a running game?
 docker compose cp scripts/verify_forecast_skill.py mcp_server:/app/v.py
@@ -186,9 +192,12 @@ docker compose cp scripts/calibrate_disease.py mcp_server:/app/c.py
 docker compose exec mcp_server python /app/c.py --days 60
 ```
 
-The training run writes [`ml/REPORT.md`](ml/REPORT.md) with baselines, skill
-scores, coefficients and a reliability curve, and **refuses to ship a model that
-does not beat calibrated persistence by a stated margin**.
+Training, baselines, skill scores, reliability curves and the pre-registered stop
+criterion live in
+[rain-tomorrow](https://github.com/AlexBenin01/rain-tomorrow), which **refuses to
+ship a threshold that does not beat calibrated persistence by a stated margin**.
+`sync_model.py` verifies a candidate before replacing the mounted one: an artefact
+that does not reproduce its own reference probabilities is never written.
 
 ## Simulation scope (MVP)
 

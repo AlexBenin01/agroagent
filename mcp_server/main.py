@@ -17,6 +17,7 @@ from models import FieldEvent
 
 import config
 import queries
+import weather_model
 import tools  # noqa: F401 — l'import registra i tool MCP
 from auth import MCPBearerAuthMiddleware
 from db.session import SessionLocal
@@ -61,6 +62,10 @@ async def background_tick() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Prima di tutto il resto: l'artefatto deve riprodurre il proprio
+    # addestramento. Se e' stato modificato a mano o sostituito con uno
+    # incompatibile e' meglio non partire che prevedere male in silenzio.
+    weather_model.get_model()
     async with mcp.session_manager.run():
         tick_task = asyncio.create_task(background_tick())
         try:

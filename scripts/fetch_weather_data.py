@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Scarica dati meteo reali da Open-Meteo Archive (ERA5) e li salva in CSV.
+"""Rigenera il nastro meteo di riserva da Open-Meteo Archive (ERA5).
 
-Gira FUORI dai container, con la sola libreria standard. Tre modalita':
+365 giorni che finiscono a oggi-LAG, salvati in data/weather. Serve a far
+girare la demo senza rete: alla creazione di un campo il nastro si scarica
+dal vivo, e questo CSV e' il ripiego.
 
-  training  1996..TRAIN_END_DATE per default 2016-01-01..2024-12-31 -> set di addestramento
-  test      dal giorno dopo TRAIN_END_DATE fino a oggi-LAG          -> set di verifica
-  tape      365 giorni che finiscono a oggi-LAG                     -> nastro di fallback
+Le modalita' 'training' e 'test' non esistono piu'. Il modello di previsione
+viene addestrato e verificato in rain-tomorrow, che possiede la propria
+pipeline di scarico: tenerne due significava vederle divergere.
+
+Gira FUORI dai container, con la sola libreria standard piu' mcp_server/
+intraday.py, condiviso col server perche' le feature siano calcolate una
+volta sola.
 
 I controlli sui dati vengono eseguiti PRIMA di scrivere: lo script fallisce
 rumorosamente invece di produrre un CSV silenziosamente rotto.
 
-Esempi:
-    python scripts/fetch_weather_data.py training
-    python scripts/fetch_weather_data.py test
-    python scripts/fetch_weather_data.py tape --lat 45.89 --lon 12.30
+    python scripts/fetch_weather_data.py
+    python scripts/fetch_weather_data.py --lat 45.89 --lon 12.30
 """
 import argparse
 import csv
@@ -24,16 +28,16 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mcp_server"))
+from intraday import HOURLY_VARS, INTRADAY_FIELDS, intraday_features  # noqa: E402
+
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 
-# --- Invarianti del progetto, motivati in ml/API_NOTES.md -------------------
-# Training e validazione si fermano qui. Il nastro di gioco vive interamente
-# dopo questa data: le due finestre non si toccano mai.
+# --- Invariante del progetto ------------------------------------------------
+# Il modello montato e' addestrato fino a questa data compresa (rain-tomorrow,
+# src/config.py TRAIN_END_DATE). Nessun giorno di gioco puo' caderci dentro, o
+# la partita si svolgerebbe su giorni che il modello ha gia' visto.
 TRAIN_END_DATE = date(2024, 12, 31)
-# Inizio del regime pluviometrico recente (§5 di API_NOTES): prima del 2016 la
-# frequenza di giorni piovosi e' ~14 punti piu' alta e il modello risulterebbe
-# tarato su un clima che non esiste piu'.
-TRAIN_START_DATE = date(2016, 1, 1)
 # L'archivio pubblica fino a oggi, ma gli ultimi giorni sono ERA5T preliminare.
 ARCHIVE_LAG_DAYS = 7
 TAPE_DAYS = 365
@@ -60,8 +64,6 @@ DAILY_VARS = [
     "wind_direction_10m_dominant",
     "cloud_cover_mean",
 ]
-HOURLY_VARS = ["relative_humidity_2m", "precipitation"]
-
 FIELDNAMES = [
     "date",
     "rainfall_mm",
@@ -73,6 +75,7 @@ FIELDNAMES = [
     "wind_speed_kmh",
     "wind_dir_deg",
     "cloud_pct",
+    *INTRADAY_FIELDS,
 ]
 
 # nome nel CSV -> nome nella risposta Open-Meteo
@@ -140,11 +143,15 @@ def leaf_wetness_by_day(hourly: dict) -> dict[str, int]:
 def build_rows(payload: dict) -> list[dict]:
     daily = payload["daily"]
     wetness = leaf_wetness_by_day(payload["hourly"])
+    shape = intraday_features(payload["hourly"])
     rows = []
     for i, day in enumerate(daily["time"]):
         row = {"date": day, "leaf_wetness_h": wetness.get(day, 0)}
         for csv_name, api_name in DAILY_COLUMN_MAP.items():
             row[csv_name] = daily[api_name][i]
+        derived = shape.get(day, {})
+        for name in INTRADAY_FIELDS:
+            row[name] = derived.get(name, 0.0)
         rows.append(row)
     return rows
 
@@ -190,6 +197,18 @@ def validate(rows: list[dict], start: date, end: date) -> None:
             raise DataQualityError(f"direzione del vento fuori scala il {row['date']}")
         if not 0 <= row["cloud_pct"] <= 100:
             raise DataQualityError(f"copertura nuvolosa fuori scala il {row['date']}")
+        # le derivate: fuori da questi limiti non sono rumore, sono un errore
+        # di calcolo, e finirebbero dritte dentro le feature del modello
+        if not 0 <= row["cloud_evening"] <= 100:
+            raise DataQualityError(f"nuvolosita' serale fuori scala il {row['date']}")
+        if not -100 <= row["cloud_trend"] <= 100:
+            raise DataQualityError(f"tendenza nuvolosa fuori scala il {row['date']}")
+        if not -180 <= row["wind_veer"] <= 180:
+            raise DataQualityError(f"rotazione del vento fuori scala il {row['date']}")
+        if not 0 <= row["precip_hours_today"] <= 24:
+            raise DataQualityError(f"ore di pioggia fuori scala il {row['date']}")
+        if row["pressure_drop_today"] < 0:
+            raise DataQualityError(f"calo di pressione negativo il {row['date']}")
 
     # 5. verifica FISICA: su almeno un anno il caldo sta in estate e il freddo in inverno
     if len(rows) >= 365:
@@ -228,23 +247,20 @@ def write_csv(rows: list[dict], path: Path) -> None:
     print(f"  scritto {path}  ({path.stat().st_size / 1024:.0f} KB)")
 
 
-def window_for(mode: str, today: date) -> tuple[date, date]:
+def tape_window(today: date) -> tuple[date, date]:
+    """365 giorni INCLUSIVI che finiscono a oggi-LAG.
+
+    L'inizio sta a -371, non a -365: contare 365 giorni inclusivi da un
+    estremo significa sottrarne 364, non 365. Stessa aritmetica di
+    mcp_server/weather_tape.py, che deve restituire la stessa finestra.
+    """
     last_available = today - timedelta(days=ARCHIVE_LAG_DAYS)
-    if mode == "training":
-        return TRAIN_START_DATE, TRAIN_END_DATE
-    if mode == "test":
-        return TRAIN_END_DATE + timedelta(days=1), last_available
-    if mode == "tape":
-        # 365 giorni INCLUSIVI che finiscono a oggi-LAG: l'inizio e' a -371,
-        # non a -365 (l'errore di aritmetica corretto in ml/API_NOTES.md §4).
-        return last_available - timedelta(days=TAPE_DAYS - 1), last_available
-    raise ValueError(f"modalita' sconosciuta: {mode}")
+    return last_available - timedelta(days=TAPE_DAYS - 1), last_available
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("mode", choices=["training", "test", "tape"])
     parser.add_argument("--lat", type=float, default=DEFAULT_LAT)
     parser.add_argument("--lon", type=float, default=DEFAULT_LON)
     parser.add_argument("--out", type=Path, default=None)
@@ -253,30 +269,19 @@ def main() -> int:
     args = parser.parse_args()
 
     today = datetime.strptime(args.today, "%Y-%m-%d").date() if args.today else date.today()
-    start, end = window_for(args.mode, today)
+    start, end = tape_window(today)
 
     if start > end:
+        raise DataQualityError(f"finestra invertita: {start} -> {end}, con --today {today}")
+    if start <= TRAIN_END_DATE:
         raise DataQualityError(
-            f"finestra invertita: {start} -> {end}. "
-            f"Con --today {today} non ci sono ancora dati per la modalita' '{args.mode}'."
-        )
-    if args.mode != "training" and start <= TRAIN_END_DATE:
-        raise DataQualityError(
-            f"INVARIANTE VIOLATA: la finestra '{args.mode}' inizia il {start}, "
-            f"dentro il periodo di addestramento (fino al {TRAIN_END_DATE})"
-        )
-    if args.mode == "training" and end > TRAIN_END_DATE:
-        raise DataQualityError(
-            f"INVARIANTE VIOLATA: il training arriverebbe al {end}, oltre {TRAIN_END_DATE}"
+            f"INVARIANTE VIOLATA: il nastro inizia il {start}, dentro il periodo di "
+            f"addestramento del modello (fino al {TRAIN_END_DATE} compreso)"
         )
 
-    out = args.out or Path("data/weather") / {
-        "training": f"veneto_daily_{start.year}_{end.year}.csv",
-        "test": f"veneto_test_{start.year}_{end.year}.csv",
-        "tape": "veneto_tape_fallback.csv",
-    }[args.mode]
+    out = args.out or Path("data/weather/veneto_tape_fallback.csv")
 
-    print(f"[{args.mode}] Conegliano ({args.lat}, {args.lon})")
+    print(f"[nastro] Conegliano ({args.lat}, {args.lon})")
     payload = fetch(args.lat, args.lon, start, end)
     grid = f"{payload['latitude']}, {payload['longitude']} @ {payload['elevation']} m"
     print(f"  nodo ERA5              : {grid}")
